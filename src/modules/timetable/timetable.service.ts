@@ -8,7 +8,15 @@ import { SubjectTeacher } from "../../entities/subject-teacher.entity.js";
 import { SubjectMaster } from "../../entities/subject-master.entity.js";
 import { User } from "../../entities/user.entity.js";
 import { Student } from "../../entities/student.entity.js";
+import { School } from "../../entities/school.entity.js";
 import { AcademicYearService } from "../academic-year/academic-year.service.js";
+import {
+  buildTimetablePdf,
+  ORDERED_DAYS,
+  type DownloadTimetableFilters,
+} from "./timetable-pdf.builder.js";
+
+export type { DownloadTimetableFilters };
 
 export interface GenerateTimetableConfig {
   classId?: number | null;
@@ -38,6 +46,8 @@ export class TimetableService {
     private userRepo: Repository<User>,
     @InjectRepository(Student)
     private studentRepo: Repository<Student>,
+    @InjectRepository(School)
+    private schoolRepo: Repository<School>,
     private ayService: AcademicYearService
   ) { }
 
@@ -120,7 +130,15 @@ export class TimetableService {
 
     const finalDivMasterId = division;
     if (finalDivMasterId && !isStudentRole) {
-      qb.andWhere("(tt.division_master_id = :finalDivMasterId OR c.division_master_id = :finalDivMasterId)", { finalDivMasterId });
+      if (/^\d+$/.test(String(finalDivMasterId))) {
+        qb.andWhere("(tt.division_master_id = :finalDivMasterId OR c.division_master_id = :finalDivMasterId)", {
+          finalDivMasterId: Number(finalDivMasterId),
+        });
+      } else {
+        qb.andWhere("LOWER(c.division) = LOWER(:finalDivName)", {
+          finalDivName: String(finalDivMasterId),
+        });
+      }
     }
 
     if (dayOfWeek) {
@@ -537,6 +555,185 @@ export class TimetableService {
       warnings,
       timetables: resultList,
     };
+  }
+
+  /**
+   * Generate filtered timetable export (PDF or CSV).
+   */
+  async generateTimetableDownload(
+    schoolId: number | null,
+    filters: DownloadTimetableFilters,
+    academicYearHeader?: string | null,
+    currentUser?: { id?: number; sub?: number; role?: string } | null
+  ): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
+    const slots = await this.getTimetables(
+      schoolId,
+      filters.classId || null,
+      filters.teacherId || null,
+      filters.division || null,
+      null,
+      academicYearHeader,
+      currentUser
+    );
+
+    const selectedDays =
+      filters.days && filters.days.length > 0
+        ? ORDERED_DAYS.filter((d) => filters.days!.includes(d))
+        : [...ORDERED_DAYS];
+    const activeDays = selectedDays.length > 0 ? selectedDays : [...ORDERED_DAYS];
+
+    let filteredSlots = slots.filter((s) => activeDays.includes((s.dayOfWeek || "").toLowerCase()));
+
+    if (filters.subjectId) {
+      filteredSlots = filteredSlots.filter((s) => String(s.subjectId) === String(filters.subjectId));
+    }
+
+    if (filters.search) {
+      const q = filters.search.toLowerCase();
+      filteredSlots = filteredSlots.filter(
+        (s) =>
+          (s.subjectName || "").toLowerCase().includes(q) ||
+          (s.teacherName || "").toLowerCase().includes(q) ||
+          (s.className || "").toLowerCase().includes(q) ||
+          (s.classroom || "").toLowerCase().includes(q)
+      );
+    }
+
+    const dayOrder = (d: string) => {
+      const idx = ORDERED_DAYS.indexOf((d || "").toLowerCase());
+      return idx === -1 ? 99 : idx;
+    };
+
+    filteredSlots.sort((a, b) => {
+      const dayDiff = dayOrder(a.dayOfWeek) - dayOrder(b.dayOfWeek);
+      if (dayDiff !== 0) return dayDiff;
+      const timeDiff = (a.startTime || "").localeCompare(b.startTime || "");
+      if (timeDiff !== 0) return timeDiff;
+      return (a.className || "").localeCompare(b.className || "");
+    });
+
+    const school = schoolId ? await this.schoolRepo.findOne({ where: { id: schoolId } }) : null;
+    const timestamp = new Date().toISOString().slice(0, 10);
+
+    if (filters.format === "csv") {
+      const csv = this.buildTimetableCsv(filteredSlots, filters);
+      return {
+        buffer: Buffer.from("\uFEFF" + csv, "utf8"),
+        contentType: "text/csv; charset=utf-8",
+        filename: `timetable-${timestamp}.csv`,
+      };
+    }
+
+    const filterLabel = await this.buildFilterSummary(schoolId, filters, activeDays, filteredSlots);
+    const pdfBuffer = await buildTimetablePdf({
+      slots: filteredSlots,
+      activeDays,
+      filters,
+      school,
+      filterSummary: filterLabel,
+    });
+    return {
+      buffer: pdfBuffer,
+      contentType: "application/pdf",
+      filename: `timetable-${timestamp}.pdf`,
+    };
+  }
+
+  private async buildFilterSummary(
+    schoolId: number | null,
+    filters: DownloadTimetableFilters,
+    activeDays: string[],
+    filteredSlots: any[]
+  ): Promise<string> {
+    const parts: string[] = [];
+
+    if (filters.classId) {
+      const cls = await this.classRepo.findOne({
+        where: [
+          { id: filters.classId, ...(schoolId ? { school_id: schoolId } : {}) },
+          { class_master_id: filters.classId, ...(schoolId ? { school_id: schoolId } : {}) },
+        ],
+      });
+      parts.push(`Class: ${cls ? cls.name : filters.classId}`);
+    } else {
+      parts.push("Class: All");
+    }
+
+    if (filters.division) {
+      const resolvedDivision =
+        /^\d+$/.test(filters.division) && filteredSlots.length > 0
+          ? filteredSlots.find((s) => s.section)?.section || filters.division
+          : filters.division;
+      parts.push(`Division: ${resolvedDivision}`);
+    }
+
+    if (filters.teacherId) {
+      const teacher = await this.userRepo.findOne({ where: { id: filters.teacherId } });
+      parts.push(`Teacher: ${teacher ? teacher.name : filters.teacherId}`);
+    }
+
+    if (filters.subjectId) {
+      const subject = await this.subjectMasterRepo.findOne({ where: { id: filters.subjectId } });
+      parts.push(`Subject: ${subject ? subject.name : filters.subjectId}`);
+    }
+
+    const dayLabel =
+      activeDays.length === ORDERED_DAYS.length
+        ? "All Days (Mon-Sat)"
+        : activeDays.map((d) => d.slice(0, 3).toUpperCase()).join(", ");
+    parts.push(`Days: ${dayLabel}`);
+
+    return parts.join("  |  ");
+  }
+
+  private escapeCsvValue(val: unknown): string {
+    const str = String(val ?? "");
+    if (/[",\r\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  }
+
+  private buildTimetableCsv(slots: any[], filters: DownloadTimetableFilters): string {
+    const headers = ["Day", "Start Time", "End Time", "Class", "Division", "Subject", "Teacher", "Classroom"];
+    const rows: string[] = [headers.join(",")];
+
+    for (const slot of slots) {
+      const classLabel = slot.className ? slot.className.replace(/-$/, "") : "";
+      rows.push(
+        [
+          (slot.dayOfWeek || "").toUpperCase(),
+          (slot.startTime || "").substring(0, 5),
+          (slot.endTime || "").substring(0, 5),
+          classLabel,
+          slot.section || "",
+          slot.subjectName || "",
+          slot.teacherName || "Unassigned",
+          slot.classroom || "",
+        ]
+          .map((v) => this.escapeCsvValue(v))
+          .join(",")
+      );
+    }
+
+    if (filters.includeBreak && filters.breakStartTime && filters.breakEndTime) {
+      rows.push(
+        [
+          "DAILY",
+          filters.breakStartTime.substring(0, 5),
+          filters.breakEndTime.substring(0, 5),
+          "ALL",
+          "",
+          filters.breakTitle || "Lunch Break",
+          "Recess",
+          "",
+        ]
+          .map((v) => this.escapeCsvValue(v))
+          .join(",")
+      );
+    }
+
+    return rows.join("\r\n");
   }
 }
 
