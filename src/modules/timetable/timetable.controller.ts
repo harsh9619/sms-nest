@@ -120,7 +120,7 @@ export class TimetableController {
         days,
         search: search ? String(search).trim() : null,
         includeBreak: includeBreakStr !== "false",
-        breakTitle: breakTitle || "Lunch & Recess Break",
+        breakTitle: breakTitle || "Lunch Break",
         breakStartTime: breakStartTime || "11:30",
         breakEndTime: breakEndTime || "12:00",
       },
