@@ -21,7 +21,7 @@ import { Roles } from "../../common/decorators/roles.decorator.js";
 @Controller("api/:schoolId/teachers")
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class TeacherController {
-  constructor(private readonly teacherService: TeacherService) {}
+  constructor(private readonly teacherService: TeacherService) { }
 
   @Get("roles")
   @Roles("admin", "principal")
@@ -42,7 +42,7 @@ export class TeacherController {
   }
 
   @Get()
-  @Roles("admin", "principal")
+  @Roles("admin", "principal", "teacher")
   async getTeachers(
     @Param("schoolId") schoolIdStr: string,
     @Query("page") pageStr?: string,
